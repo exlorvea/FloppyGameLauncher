@@ -22,6 +22,16 @@
 Turn floppy disks into physical launch cartridges for modern software.
 Launch Steam, Epic Games, websites, folders, or any local executable automatically by inserting a ***physical floppy disk***.
 
+
+[![Release](https://img.shields.io/github/v/release/exlorvea/FloppyGameLauncher?sort=semver)](https://github.com/exlorvea/FloppyGameLauncher/releases/latest)
+![License](https://img.shields.io/github/license/exlorvea/FloppyGameLauncher)
+![Windows](https://img.shields.io/badge/Windows-Supported-0078D4)
+![Linux](https://img.shields.io/badge/Linux-Beta-orange)
+![PowerShell](https://img.shields.io/badge/PowerShell-Windows-blue)
+![Bash](https://img.shields.io/badge/Bash-Linux-4EAA25)
+![Last Commit](https://img.shields.io/github/last-commit/exlorvea/FloppyGameLauncher)
+![Stars](https://img.shields.io/github/stars/exlorvea/FloppyGameLauncher)
+
 ---
 ```text                                                                                
  ▄████▄ ▄▄▄▄   ▄▄▄  ▄▄ ▄▄ ▄▄▄▄▄▄   ▄▀▀▄     ▄█████ ▄▄▄▄  ▄▄▄▄▄ ▄▄▄▄  ▄▄ ▄▄▄▄▄▄ ▄▄▄▄ 
