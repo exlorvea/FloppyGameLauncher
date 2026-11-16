@@ -1,3 +1,8 @@
+# FloppyGameLauncher
+# Copyright (C) 2026 exlorvea
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Version 1.0.0
+
 $FloppyDrive = "A:"
 $FileToRead = Join-Path $FloppyDrive "game.txt"
 
