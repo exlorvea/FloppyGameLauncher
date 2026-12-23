@@ -4,15 +4,8 @@
 ###################################
 set -uo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 
-# Points de montage courants.
-# /media/floppy permet aussi un montage fixe via fstab.
-MOUNT_PATHS=(
-    "/media/floppy"
-    "/media/$USER"
-    "/run/media/$USER"
-)
 
 GAME_FILE_NAME="game.txt"
 
@@ -52,41 +45,47 @@ show_version() {
 }
 
 
+
 # ------------------------------------------------------------
 # Recherche de game.txt
 # ------------------------------------------------------------
 
 find_game_file() {
-    local base
-    local result
+    local device
+    local properties
+    local mountpoint
 
-    for base in "${MOUNT_PATHS[@]}"; do
-        [[ -d "$base" ]] || continue
+    # Parcourt les périphériques bloc du système.
+    while IFS= read -r device; do
 
-        # Cas /media/floppy/game.txt
-        if [[ -f "$base/$GAME_FILE_NAME" ]]; then
-            printf '%s\n' "$base/$GAME_FILE_NAME"
-            return 0
-        fi
+        # Récupère les propriétés udev du périphérique.
+        properties="$(
+            udevadm info --query=property --name="$device" 2>/dev/null
+        )" || continue
 
-        # Cas /media/user/FLOPPY/game.txt
-        result="$(
-            find "$base" \
-                -mindepth 1 \
-                -maxdepth 2 \
-                -type f \
-                -name "$GAME_FILE_NAME" \
-                -print -quit 2>/dev/null
-        )"
+        # Ignore les périphériques qui ne sont pas
+        # identifiés comme lecteurs de disquettes.
+        [[ "$properties" =~ (^|$'\n')ID_DRIVE_FLOPPY=1($'\n'|$) ]] || continue
 
-        if [[ -n "$result" ]]; then
-            printf '%s\n' "$result"
-            return 0
-        fi
-    done
+        # Récupère les points de montage du périphérique.
+        while IFS= read -r mountpoint; do
 
+            [[ -n "$mountpoint" ]] || continue
+
+            # Recherche game.txt à la racine de la disquette.
+            if [[ -f "$mountpoint/$GAME_FILE_NAME" ]]; then
+                printf '%s\n' "$mountpoint/$GAME_FILE_NAME"
+                return 0
+            fi
+
+        done < <(findmnt -rn -S "$device" -o TARGET)
+
+    done < <(lsblk -dnpo PATH)
+
+    # Aucun fichier game.txt trouvé sur une disquette montée.
     return 1
 }
+
 
 
 # ------------------------------------------------------------
