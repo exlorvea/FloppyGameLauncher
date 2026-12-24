@@ -4,14 +4,14 @@
 ###################################
 set -uo pipefail
 
-VERSION="0.2.0"
-
-
+VERSION="0.3.0"
 GAME_FILE_NAME="game.txt"
-
+MAX_BYTES=65536
+ALLOWLIST="${XDG_CONFIG_HOME:-$HOME/.config}/floppygamelauncher/allowed-targets.txt"
+RUNTIME="${XDG_RUNTIME_DIR:-}"
 
 # ------------------------------------------------------------
-# Affichage
+# Affichage et dépendances
 # ------------------------------------------------------------
 
 show_help() {
@@ -19,12 +19,12 @@ show_help() {
 FloppyGameLauncher Linux v${VERSION}
 
 Usage:
-    floppygamelauncher [OPTION]
+    floppydisklinux [OPTION]
 
 Options:
-    --launch       Force launch all targets from the inserted floppy.
-    --status       Show the detected floppy and its targets.
-    --daemon       Run FloppyGameLauncher in monitoring mode.
+    --launch       Manually launch targets from the inserted floppy.
+    --status       Show the targets on the inserted floppy.
+    --daemon       Watch for new media; Ctrl+C to stop.
     --version      Show version information.
     --help         Show this help message.
 
@@ -33,239 +33,417 @@ game.txt format:
     # Comments are ignored.
     target=steam://rungameid/620
     target=https://example.org
-    target=/home/user/program
+    target=/usr/bin/konsole
 
-Multiple target= entries are supported and launched sequentially.
+Auto-mounts are temporary, read-only and noexec.
+Existing mounts are not unmounted by this program.
+The daemon waits for a new insertion; use --launch for a disk already present.
+Local paths must be absolute, on fixed local storage, and explicitly approved
+(one canonical path per line in $ALLOWLIST).
+Only HTTP(S) and Steam game-ID URIs are accepted.
 EOF
 }
 
-
-show_version() {
-    echo "FloppyGameLauncher Linux v${VERSION}"
+log() {
+    printf '[%(%F %T)T] %s\n' -1 "$*" >&2
 }
 
-
+check_dependencies() {
+    local cmd
+    local missing=0
+    for cmd in lsblk findmnt udevadm udisksctl xdg-open realpath head timeout flock stdbuf; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            log "Missing dependency: $cmd"
+            missing=1
+        fi
+    done
+    (( missing == 0 )) || return 1
+    if (( EUID == 0 )); then
+        log "Run this program as your desktop user, not root."
+        return 1
+    fi
+    if [[ -z "$RUNTIME" || ! -d "$RUNTIME" || ! -O "$RUNTIME" ]]; then
+        log "No valid XDG_RUNTIME_DIR. Run from your user session."
+        return 1
+    fi
+}
 
 # ------------------------------------------------------------
-# Recherche de game.txt
+# Identification des lecteurs et du support
 # ------------------------------------------------------------
 
-find_game_file() {
-    local device
-    local properties
-    local mountpoint
-
-    # Parcourt les périphériques bloc du système.
+# Utilise la base udev, sans sonder physiquement tous les disques.
+floppy_devices() {
+    local device props
     while IFS= read -r device; do
-
-        # Récupère les propriétés udev du périphérique.
-        properties="$(
-            udevadm info --query=property --name="$device" 2>/dev/null
-        )" || continue
-
-        # Ignore les périphériques qui ne sont pas
-        # identifiés comme lecteurs de disquettes.
-        [[ "$properties" =~ (^|$'\n')ID_DRIVE_FLOPPY=1($'\n'|$) ]] || continue
-
-        # Récupère les points de montage du périphérique.
-        while IFS= read -r mountpoint; do
-
-            [[ -n "$mountpoint" ]] || continue
-
-            # Recherche game.txt à la racine de la disquette.
-            if [[ -f "$mountpoint/$GAME_FILE_NAME" ]]; then
-                printf '%s\n' "$mountpoint/$GAME_FILE_NAME"
-                return 0
-            fi
-
-        done < <(findmnt -rn -S "$device" -o TARGET)
-
-    done < <(lsblk -dnpo PATH)
-
-    # Aucun fichier game.txt trouvé sur une disquette montée.
-    return 1
+        props="$(udevadm info --query=property --name="$device" 2>/dev/null)" || continue
+        [[ $'\n'$props$'\n' == *$'\nID_DRIVE_FLOPPY=1\n'* ]] &&
+            printf '%s\n' "$device"
+    done < <(lsblk -adnpo PATH)
+    return 0
 }
 
+# Récupère l'état courant, sans interpréter les propriétés comme du Bash.
+# Les variables sont réinitialisées à chaque appel.
+media_info() {
+    local props line
+    MEDIA_SEQ=""
+    MEDIA_FS=""
+    MEDIA_USAGE=""
+    MEDIA_FLOPPY=0
+    [[ "$1" == /dev/* ]] || return 1
+    props="$(udevadm info --query=property --name="$1" 2>/dev/null)" || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            ID_DRIVE_FLOPPY=1) MEDIA_FLOPPY=1 ;;
+            DISKSEQ=*)         MEDIA_SEQ="${line#*=}" ;;
+            ID_FS_TYPE=*)      MEDIA_FS="${line#*=}" ;;
+            ID_FS_USAGE=*)     MEDIA_USAGE="${line#*=}" ;;
+        esac
+    done <<< "$props"
+    [[ "$MEDIA_FLOPPY" == 1 && "$MEDIA_SEQ" =~ ^[0-9]+$ ]]
+}
 
+media_present() {
+    [[ "$MEDIA_USAGE" == filesystem && -n "$MEDIA_FS" ]]
+}
+
+# findmnt --raw encode certains caractères (espaces, etc.) en \xNN.
+# Un montage multiple est refusé pour éviter toute ambiguïté.
+mount_info() {
+    local entry encoded
+    MOUNT_ID=""
+    MOUNT_POINT=""
+    entry="$(findmnt -rn -S "$1" -o ID,TARGET 2>/dev/null)" || return 1
+    [[ -n "$entry" ]] || return 1
+    [[ "$entry" != *$'\n'* ]] || return 2
+    read -r MOUNT_ID encoded <<< "$entry"
+    [[ "$MOUNT_ID" =~ ^[0-9]+$ && -n "$encoded" ]] || return 2
+    printf -v MOUNT_POINT '%b' "$encoded"
+    [[ "$MOUNT_POINT" == /* ]] || return 2
+}
 
 # ------------------------------------------------------------
-# Lecture de game.txt
+# Montage et lecture de game.txt
 # ------------------------------------------------------------
+
+mount_floppy() {
+    log "Mounting $1 (ro,noexec)."
+    timeout 30s udisksctl mount -b "$1" --options ro,noexec --no-user-interaction >&2
+}
+
+unmount_floppy() {
+    log "Unmounting $1."
+    timeout 30s udisksctl unmount -b "$1" --no-user-interaction >&2
+}
 
 read_targets() {
-    local file="$1"
-    local line
-    local target
-
+    local line target
     while IFS= read -r line || [[ -n "$line" ]]; do
-
-        # Supprime un éventuel CR venant d'un fichier Windows CRLF.
         line="${line%$'\r'}"
-
-        # Ignore lignes vides.
         [[ "$line" =~ ^[[:space:]]*$ ]] && continue
-
-        # Ignore commentaires.
         [[ "$line" =~ ^[[:space:]]*# ]] && continue
-
-        # Ignore tout ce qui n'est pas target=...
         [[ "$line" =~ ^[[:space:]]*target[[:space:]]*=(.*)$ ]] || continue
-
         target="${BASH_REMATCH[1]}"
-
-        # Retire espaces en début/fin.
         target="${target#"${target%%[![:space:]]*}"}"
         target="${target%"${target##*[![:space:]]}"}"
-
         [[ -n "$target" ]] && printf '%s\n' "$target"
-
-    done < "$file"
+    done
+    return 0
 }
 
+# Sous-shell : verrou commun entre --status, --launch et --daemon.
+# Seules les cibles sont écrites sur stdout ; les logs vont sur stderr.
+collect_targets() (
+    local device="$1" sequence="$2" stale_id="${3:-}"
+    local own_id="" expected_id="" content file rc=0 opts
+    local LC_ALL=C
+
+    # Ne démonte jamais un montage qui n'a pas été créé par cet appel.
+    cleanup_mount() {
+        [[ -n "$own_id" ]] || return 0
+        if mount_info "$device" && [[ "$MOUNT_ID" == "$own_id" ]]; then
+            unmount_floppy "$device" || {
+                log "Unmount failed; do not remove the disk until it is safely unmounted."
+                return 1
+            }
+        fi
+        own_id=""
+    }
+    trap 'cleanup_mount || true' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    umask 077
+    exec 8>"$RUNTIME/floppygamelauncher-media.lock" || return 1
+    flock -w 15 8 || { log "Another media operation is in progress."; return 1; }
+
+    media_info "$device" && media_present && [[ "$MEDIA_SEQ" == "$sequence" ]] || {
+        log "No current filesystem on $device."
+        return 1
+    }
+
+    mount_info "$device" || rc=$?
+    case "$rc" in
+        0)
+            if [[ -n "$stale_id" && "$MOUNT_ID" == "$stale_id" ]]; then
+                log "Possible stale mount on $device; unmount it safely before retrying."
+                return 1
+            fi
+            log "Using existing mount: $MOUNT_POINT"
+            ;;
+        1)
+            if mount_floppy "$device"; then
+                mount_info "$device" || { log "Mount could not be verified."; return 1; }
+                own_id="$MOUNT_ID"
+                opts="$(findmnt -rn -S "$device" -o OPTIONS 2>/dev/null)" || return 1
+                if [[ ",$opts," != *,ro,* || ",$opts," != *,noexec,* ]]; then
+                    log "Required read-only/noexec options not found; refusing to read."
+                    return 1
+                fi
+            else
+                # KDE peut avoir monté le support entre les deux opérations.
+                mount_info "$device" || return 1
+                [[ -z "$stale_id" || "$MOUNT_ID" != "$stale_id" ]] || return 1
+                log "Using mount created by another process: $MOUNT_POINT"
+            fi
+            ;;
+        *) log "Ambiguous mount on $device; skipping."; return 1 ;;
+    esac
+
+    expected_id="$MOUNT_ID"
+    file="$MOUNT_POINT/$GAME_FILE_NAME"
+    # Pas de lecture sur un support qui a changé entre-temps.
+    media_info "$device" && media_present && [[ "$MEDIA_SEQ" == "$sequence" ]] || return 1
+    mount_info "$device" && [[ "$MOUNT_ID" == "$expected_id" ]] || return 1
+    # Le fichier de configuration doit être un fichier normal à la racine.
+    [[ -f "$file" && ! -L "$file" && -r "$file" ]] || {
+        log "No readable $GAME_FILE_NAME on $device."
+        return 1
+    }
+    log "Reading: $file"
+    # Limite la quantité de données lues. Ne charge jamais les autres fichiers.
+    content="$(timeout 20s head -c "$((MAX_BYTES + 1))" -- "$file")" || {
+        log "Read failed: $file"
+        return 1
+    }
+    (( ${#content} <= MAX_BYTES )) || { log "Configuration too large."; return 1; }
+    media_info "$device" && media_present && [[ "$MEDIA_SEQ" == "$sequence" ]] || {
+        log "Media changed during reading; discarding targets."
+        return 1
+    }
+    mount_info "$device" && [[ "$MOUNT_ID" == "$expected_id" ]] || return 1
+
+    # Si le lanceur a monté la disquette, il la libère avant tout lancement.
+    cleanup_mount || return 1
+    read_targets <<< "$content"
+)
 
 # ------------------------------------------------------------
-# Lancement
+# Validation des cibles et lancement
 # ------------------------------------------------------------
 
-launch_target() {
-    local target="$1"
+# Vérifie le stockage réel de la cible après résolution des liens symboliques.
+# Politique conservatrice : stockage bloc fixe uniquement, pas de réseau,
+# de tmpfs, d'USB, de loop, ni de périphérique annoncé comme amovible/hotplug.
+fixed_local_path() {
+    local path="$1" majmin chain type rm hotplug transport fixed=0
+    majmin="$(findmnt -rn -T "$path" -o MAJ:MIN 2>/dev/null)" || return 1
+    [[ "$majmin" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    chain="$(lsblk -snr -o TYPE,RM,HOTPLUG,TRAN "/dev/block/$majmin" 2>/dev/null)" || return 1
+    [[ -n "$chain" ]] || return 1
+    while read -r type rm hotplug transport; do
+        [[ "$rm" == 0 && "$hotplug" == 0 ]] || return 1
+        case "$type:$transport" in
+            loop:*|rom:*|*:*usb*|*:*mmc*|*:*fc*|*:*iscsi*|*:*sas*) return 1 ;;
+            disk:*) fixed=1 ;;
+        esac
+    done <<< "$chain"
+    (( fixed == 1 ))
+}
 
-    # URI : Steam, HTTP(S), protocoles personnalisés...
-    if [[ "$target" =~ ^[a-zA-Z][a-zA-Z0-9+.-]*:// ]]; then
-
-        echo "Launching URI: $target"
-
-        xdg-open "$target" >/dev/null 2>&1 &
-
-        return 0
-    fi
-
-
-    # Fichier exécutable
-    if [[ -f "$target" && -x "$target" ]]; then
-
-        echo "Launching executable: $target"
-
-        "$target" >/dev/null 2>&1 &
-
-        return 0
-    fi
-
-
-    # Fichier non exécutable ou dossier
-    if [[ -e "$target" ]]; then
-
-        echo "Opening: $target"
-
-        xdg-open "$target" >/dev/null 2>&1 &
-
-        return 0
-    fi
-
-
-    echo "Warning: invalid target: $target" >&2
+approved_local_path() {
+    local requested="$1" path allow entry
+    [[ "$requested" == /* ]] || return 1
+    path="$(realpath -e -- "$requested" 2>/dev/null)" || return 1
+    [[ "$path" != *[[:cntrl:]]* ]] || return 1
+    fixed_local_path "$path" || return 1
+    allow="$(realpath -e -- "$ALLOWLIST" 2>/dev/null)" || return 1
+    [[ -f "$allow" && -O "$allow" ]] || return 1
+    fixed_local_path "$allow" || return 1
+    while IFS= read -r entry || [[ -n "$entry" ]]; do
+        [[ "$entry" == "$path" ]] && {
+            printf '%s\n' "$path"
+            return 0
+        }
+    done < "$allow"
     return 1
 }
 
-
-launch_floppy() {
-    local game_file
-    local target
-    local found=0
-
-    if ! game_file="$(find_game_file)"; then
-        echo "No compatible floppy detected." >&2
+# Aucun eval, source, argument shell ou chmod d'un programme cible.
+launch_target() {
+    local target="$1" path
+    [[ "$target" != *[[:cntrl:]]* ]] || { log "Rejected control characters."; return 1; }
+    if [[ "$target" =~ ^steam://rungameid/[0-9]+$ ||
+          "$target" =~ ^https?://[^[:space:]]+$ ]]; then
+        log "Launching URI: $target"
+        ( cd -- "$HOME" && xdg-open "$target" </dev/null ) 9>&- &
+    elif path="$(approved_local_path "$target")"; then
+        if [[ -f "$path" && -x "$path" ]]; then
+            log "Launching approved executable: $path"
+            ( cd -- "$HOME" && "$path" </dev/null ) 9>&- &
+        elif [[ -d "$path" || -f "$path" ]]; then
+            log "Opening approved local path: $path"
+            ( cd -- "$HOME" && xdg-open "$path" </dev/null ) 9>&- &
+        else
+            log "Rejected unsupported local path."
+            return 1
+        fi
+    else
+        log "Rejected target: $target"
         return 1
     fi
-
-    echo "Using: $game_file"
-
-    while IFS= read -r target; do
-        found=1
-        launch_target "$target" || true
-    done < <(read_targets "$game_file")
-
-    if (( found == 0 )); then
-        echo "No valid target found in game.txt." >&2
-        return 1
-    fi
+    # Retourne une demande de lancement, pas la preuve que l'application a démarré.
+    return 0
 }
 
-
-# ------------------------------------------------------------
-# Status
-# ------------------------------------------------------------
-
-show_status() {
-    local game_file
-    local target
-    local count=0
-
-    if ! game_file="$(find_game_file)"; then
-        echo "Floppy: not detected"
-        return 1
-    fi
-
-    echo "Floppy: detected"
-    echo "File:   $game_file"
-    echo
-    echo "Targets:"
-
+dispatch_targets() {
+    local content="$1" target accepted=0
     while IFS= read -r target; do
-        ((count++))
-        printf '  [%d] %s\n' "$count" "$target"
-    done < <(read_targets "$game_file")
-
-    if (( count == 0 )); then
-        echo "  None"
-    fi
+        [[ -n "$target" ]] || continue
+        if launch_target "$target"; then
+            ((accepted += 1))
+        fi
+    done <<< "$content"
+    (( accepted > 0 )) || { log "No accepted target."; return 1; }
+    log "$accepted launch request(s) submitted."
 }
 
+# ------------------------------------------------------------
+# CLI : lancement manuel et status
+# ------------------------------------------------------------
+
+manual_action() {
+    local mode="$1" device sequence targets target count=0
+    while IFS= read -r device; do
+        media_info "$device" && media_present || continue
+        sequence="$MEDIA_SEQ"
+        targets="$(collect_targets "$device" "$sequence")" || continue
+        [[ -n "$targets" ]] || continue
+        if [[ "$mode" == launch ]]; then
+            dispatch_targets "$targets"
+            return $?
+        fi
+        printf 'Floppy: detected\nDevice: %s\nDISKSEQ: %s\n\nTargets:\n' "$device" "$sequence"
+        while IFS= read -r target; do
+            ((count += 1))
+            printf '  [%d] %q\n' "$count" "$target"
+        done <<< "$targets"
+        return 0
+    done < <(floppy_devices)
+    log "No compatible floppy with readable targets detected."
+    return 1
+}
 
 # ------------------------------------------------------------
-# Daemon
+# Daemon : événements udev, sans polling du lecteur
 # ------------------------------------------------------------
+
+declare -A LAST_SEQ=()
+declare -A LAST_MOUNT=()
+
+# Réévalue l'état courant plutôt que de faire confiance à un événement ancien.
+handle_event() {
+    local action="$1" device="$2" sequence old_mount current_mount targets
+    [[ "$device" == /dev/* ]] || return 0
+    case "$action" in add|change|remove) ;; *) return 0 ;; esac
+
+    if [[ "$action" == remove ]]; then
+        unset 'LAST_SEQ[$device]' 'LAST_MOUNT[$device]'
+        return 0
+    fi
+
+    media_info "$device" || return 0
+    sequence="$MEDIA_SEQ"
+    old_mount="${LAST_MOUNT[$device]:-}"
+    current_mount=""
+    if mount_info "$device"; then current_mount="$MOUNT_ID"; fi
+    if [[ "${LAST_SEQ[$device]:-}" == "$sequence" ]]; then
+        LAST_MOUNT[$device]="$current_mount"
+        return 0
+    fi
+
+    LAST_SEQ[$device]="$sequence"
+    LAST_MOUNT[$device]="$current_mount"
+    if ! media_present; then
+        log "Media removed: $device (DISKSEQ=$sequence)."
+        [[ -z "$current_mount" ]] || log "Existing mount remains; unmount it safely."
+        return 0
+    fi
+
+    log "Media inserted: $device (DISKSEQ=$sequence)."
+    if targets="$(collect_targets "$device" "$sequence" "$old_mount")"; then
+        [[ -z "$targets" ]] || dispatch_targets "$targets" || true
+    else
+        log "No launch for this insertion. Use --launch to retry manually."
+    fi
+    LAST_MOUNT[$device]=""
+    if mount_info "$device"; then LAST_MOUNT[$device]="$MOUNT_ID"; fi
+    return 0
+}
 
 run_daemon() {
-    echo "Daemon mode is not implemented yet."
+    local device line action="" event_device="" monitor_fd
+    umask 077
+    exec 9>"$RUNTIME/floppygamelauncher-daemon.lock" || return 1
+    flock -n 9 || { log "Daemon already running."; return 1; }
+
+    # L'écoute est démarrée avant l'inventaire initial.
+    coproc FGL_MONITOR { exec stdbuf -oL udevadm monitor --udev --property --subsystem-match=block 9>&-; }
+    MONITOR_PID="${FGL_MONITOR_PID:-}"
+    monitor_fd="${FGL_MONITOR[0]:-}"
+    [[ -n "$MONITOR_PID" && -n "$monitor_fd" ]] || { log "Cannot start udev monitor."; return 1; }
+    trap 'kill "$MONITOR_PID" 2>/dev/null || true; wait "$MONITOR_PID" 2>/dev/null || true' EXIT
+    trap 'exit 0' INT TERM
+
+    # Au démarrage, mémorise les supports présents sans les lancer.
+    while IFS= read -r device; do
+        media_info "$device" || continue
+        LAST_SEQ[$device]="$MEDIA_SEQ"
+        LAST_MOUNT[$device]=""
+        if mount_info "$device"; then LAST_MOUNT[$device]="$MOUNT_ID"; fi
+    done < <(floppy_devices)
+    log "Monitoring floppy media events. Press Ctrl+C to stop."
+
+    while IFS= read -r -u "$monitor_fd" line; do
+        case "$line" in
+            ACTION=*) action="${line#*=}" ;;
+            DEVNAME=*) event_device="${line#*=}" ;;
+            "")
+                if [[ -n "$action" && -n "$event_device" ]]; then
+                    handle_event "$action" "$event_device"
+                fi
+                action="" event_device=""
+                ;;
+        esac
+    done
+    log "udev monitor stopped."
     return 1
 }
 
-
 # ------------------------------------------------------------
-# CLI
+# Entrée
 # ------------------------------------------------------------
 
-case "${1:-}" in
+main() {
+    case "${1:-}" in
+        --help|-h|"") show_help ;;
+        --version) printf 'FloppyGameLauncher Linux v%s\n' "$VERSION" ;;
+        --status) check_dependencies && manual_action status ;;
+        --launch) check_dependencies && manual_action launch ;;
+        --daemon) check_dependencies && run_daemon ;;
+        *) printf 'Unknown option: %s\nUse --help.\n' "$1" >&2; return 2 ;;
+    esac
+}
 
-    --launch)
-        launch_floppy
-        ;;
-
-    --status)
-        show_status
-        ;;
-
-    --daemon)
-        run_daemon
-        ;;
-
-    --version)
-        show_version
-        ;;
-
-    --help|-h)
-        show_help
-        ;;
-
-    "")
-        show_help
-        ;;
-
-    *)
-        echo "Unknown option: $1" >&2
-        echo "Use --help for usage information." >&2
-        exit 2
-        ;;
-
-esac
+main "$@"
