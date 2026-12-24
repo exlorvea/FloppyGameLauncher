@@ -1,0 +1,19 @@
+[Unit]
+Description=FloppyGameLauncher Linux media monitor
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/floppydisklinux --daemon
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=3s
+KillMode=mixed
+TimeoutStopSec=90s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=floppygamelauncher
+
+[Install]
+WantedBy=graphical-session.target
