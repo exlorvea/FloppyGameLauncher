@@ -4,7 +4,8 @@
 ###################################
 set -uo pipefail
 
-VERSION="0.3.0"
+VERSION="0.4.0"
+SERVICE_UNIT="floppygamelauncher.service"
 GAME_FILE_NAME="game.txt"
 MAX_BYTES=65536
 ALLOWLIST="${XDG_CONFIG_HOME:-$HOME/.config}/floppygamelauncher/allowed-targets.txt"
@@ -25,6 +26,8 @@ Options:
     --launch       Manually launch targets from the inserted floppy.
     --status       Show the targets on the inserted floppy.
     --daemon       Watch for new media; Ctrl+C to stop.
+    --log          Show the latest 100 service journal entries.
+    --log --follow Follow the service journal in real time.
     --version      Show version information.
     --help         Show this help message.
 
@@ -41,6 +44,9 @@ The daemon waits for a new insertion; use --launch for a disk already present.
 Local paths must be absolute, on fixed local storage, and explicitly approved
 (one canonical path per line in $ALLOWLIST).
 Only HTTP(S) and Steam game-ID URIs are accepted.
+Launches use independent systemd user services (systemd 254 or later).
+The graphical user session must be available; never run as root.
+--log reads the installed daemon service journal; manual commands log to the terminal.
 EOF
 }
 
@@ -49,9 +55,13 @@ log() {
 }
 
 check_dependencies() {
-    local cmd
+    local mode="${1:-}" cmd
     local missing=0
-    for cmd in lsblk findmnt udevadm udisksctl xdg-open realpath head timeout flock stdbuf; do
+    local -a deps=(lsblk findmnt udevadm udisksctl xdg-open realpath head timeout flock stdbuf)
+    if [[ "$mode" == launch || "$mode" == daemon ]]; then
+        deps+=(systemd-run)
+    fi
+    for cmd in "${deps[@]}"; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             log "Missing dependency: $cmd"
             missing=1
@@ -280,21 +290,41 @@ approved_local_path() {
     return 1
 }
 
+# Une unité transitoire par application, indépendante du démon.
+# ExitType=cgroup conserve les processus enfants si le lanceur initial se termine.
+# PartOf ferme ces unités à la fermeture de la session graphique, pas à l’arrêt du démon.
+# Les arguments restent littéraux : aucune expansion des variables par systemd.
+run_application() {
+    if systemd-run --user --quiet --collect --service-type=exec \
+        --property=ExitType=cgroup \
+        --property=PartOf=graphical-session.target \
+        --slice=app.slice \
+        --expand-environment=no \
+        --working-directory="$HOME" \
+        -- "$@" 9>&- </dev/null; then
+        return 0
+    fi
+    log "Could not start transient user service for this target."
+    return 1
+}
+
 # Aucun eval, source, argument shell ou chmod d'un programme cible.
 launch_target() {
-    local target="$1" path
+    local target="$1" path opener
     [[ "$target" != *[[:cntrl:]]* ]] || { log "Rejected control characters."; return 1; }
     if [[ "$target" =~ ^steam://rungameid/[0-9]+$ ||
           "$target" =~ ^https?://[^[:space:]]+$ ]]; then
         log "Launching URI: $target"
-        ( cd -- "$HOME" && xdg-open "$target" </dev/null ) 9>&- &
+        opener="$(command -v xdg-open)" || return 1
+        run_application "$opener" "$target" || return 1
     elif path="$(approved_local_path "$target")"; then
         if [[ -f "$path" && -x "$path" ]]; then
             log "Launching approved executable: $path"
-            ( cd -- "$HOME" && "$path" </dev/null ) 9>&- &
+            run_application "$path" || return 1
         elif [[ -d "$path" || -f "$path" ]]; then
             log "Opening approved local path: $path"
-            ( cd -- "$HOME" && xdg-open "$path" </dev/null ) 9>&- &
+            opener="$(command -v xdg-open)" || return 1
+            run_application "$opener" "$path" || return 1
         else
             log "Rejected unsupported local path."
             return 1
@@ -404,7 +434,7 @@ run_daemon() {
     monitor_fd="${FGL_MONITOR[0]:-}"
     [[ -n "$MONITOR_PID" && -n "$monitor_fd" ]] || { log "Cannot start udev monitor."; return 1; }
     trap 'kill "$MONITOR_PID" 2>/dev/null || true; wait "$MONITOR_PID" 2>/dev/null || true' EXIT
-    trap 'exit 0' INT TERM
+    trap 'log "Stopping floppy monitor."; exit 0' INT TERM
 
     # Au démarrage, mémorise les supports présents sans les lancer.
     while IFS= read -r device; do
@@ -432,6 +462,29 @@ run_daemon() {
 }
 
 # ------------------------------------------------------------
+# Journal du service utilisateur
+# ------------------------------------------------------------
+
+show_log() {
+    local -a args=(--user --unit="$SERVICE_UNIT" --lines=100 --no-pager --output=cat)
+    case "${1:-}" in
+        "") ;;
+        --follow) args+=(--follow) ;;
+        *) printf 'Usage: floppydisklinux --log [--follow]\n' >&2; return 2 ;;
+    esac
+    if (( $# > 1 )); then
+        printf 'Usage: floppydisklinux --log [--follow]\n' >&2
+        return 2
+    fi
+    command -v journalctl >/dev/null 2>&1 || { log "Missing dependency: journalctl"; return 1; }
+    if (( EUID == 0 )); then
+        log "Read the journal from your desktop user session, not root."
+        return 1
+    fi
+    exec journalctl "${args[@]}"
+}
+
+# ------------------------------------------------------------
 # Entrée
 # ------------------------------------------------------------
 
@@ -439,9 +492,10 @@ main() {
     case "${1:-}" in
         --help|-h|"") show_help ;;
         --version) printf 'FloppyGameLauncher Linux v%s\n' "$VERSION" ;;
-        --status) check_dependencies && manual_action status ;;
-        --launch) check_dependencies && manual_action launch ;;
-        --daemon) check_dependencies && run_daemon ;;
+        --status) check_dependencies status && manual_action status ;;
+        --launch) check_dependencies launch && manual_action launch ;;
+        --daemon) check_dependencies daemon && run_daemon ;;
+        --log) shift; show_log "$@" ;;
         *) printf 'Unknown option: %s\nUse --help.\n' "$1" >&2; return 2 ;;
     esac
 }
