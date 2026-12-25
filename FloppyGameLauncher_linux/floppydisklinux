@@ -4,7 +4,7 @@
 ###################################
 set -uo pipefail
 
-VERSION="0.4.0"
+VERSION="0.5.0"
 SERVICE_UNIT="floppygamelauncher.service"
 GAME_FILE_NAME="game.txt"
 MAX_BYTES=65536
@@ -12,7 +12,7 @@ ALLOWLIST="${XDG_CONFIG_HOME:-$HOME/.config}/floppygamelauncher/allowed-targets.
 RUNTIME="${XDG_RUNTIME_DIR:-}"
 
 # ------------------------------------------------------------
-# Affichage et dépendances
+# Output and dependencies
 # ------------------------------------------------------------
 
 show_help() {
@@ -79,10 +79,10 @@ check_dependencies() {
 }
 
 # ------------------------------------------------------------
-# Identification des lecteurs et du support
+# Floppy drive and media identification
 # ------------------------------------------------------------
 
-# Utilise la base udev, sans sonder physiquement tous les disques.
+# Use the udev database without physically probing every disk.
 floppy_devices() {
     local device props
     while IFS= read -r device; do
@@ -93,8 +93,8 @@ floppy_devices() {
     return 0
 }
 
-# Récupère l'état courant, sans interpréter les propriétés comme du Bash.
-# Les variables sont réinitialisées à chaque appel.
+# Read the current state without interpreting properties as Bash code.
+# Reset the variables on every call.
 media_info() {
     local props line
     MEDIA_SEQ=""
@@ -118,8 +118,8 @@ media_present() {
     [[ "$MEDIA_USAGE" == filesystem && -n "$MEDIA_FS" ]]
 }
 
-# findmnt --raw encode certains caractères (espaces, etc.) en \xNN.
-# Un montage multiple est refusé pour éviter toute ambiguïté.
+# findmnt --raw encodes certain characters (spaces, etc.) as \xNN.
+# Reject multiple mounts to avoid ambiguity.
 mount_info() {
     local entry encoded
     MOUNT_ID=""
@@ -134,7 +134,7 @@ mount_info() {
 }
 
 # ------------------------------------------------------------
-# Montage et lecture de game.txt
+# Mounting and reading game.txt
 # ------------------------------------------------------------
 
 mount_floppy() {
@@ -162,14 +162,14 @@ read_targets() {
     return 0
 }
 
-# Sous-shell : verrou commun entre --status, --launch et --daemon.
-# Seules les cibles sont écrites sur stdout ; les logs vont sur stderr.
+# Subshell: shared lock for --status, --launch and --daemon.
+# Write only targets to stdout; send logs to stderr.
 collect_targets() (
     local device="$1" sequence="$2" stale_id="${3:-}"
     local own_id="" expected_id="" content file rc=0 opts
     local LC_ALL=C
 
-    # Ne démonte jamais un montage qui n'a pas été créé par cet appel.
+    # Never unmount a filesystem that was not mounted by this call.
     cleanup_mount() {
         [[ -n "$own_id" ]] || return 0
         if mount_info "$device" && [[ "$MOUNT_ID" == "$own_id" ]]; then
@@ -212,7 +212,7 @@ collect_targets() (
                     return 1
                 fi
             else
-                # KDE peut avoir monté le support entre les deux opérations.
+                # KDE may have mounted the media between the two operations.
                 mount_info "$device" || return 1
                 [[ -z "$stale_id" || "$MOUNT_ID" != "$stale_id" ]] || return 1
                 log "Using mount created by another process: $MOUNT_POINT"
@@ -223,16 +223,16 @@ collect_targets() (
 
     expected_id="$MOUNT_ID"
     file="$MOUNT_POINT/$GAME_FILE_NAME"
-    # Pas de lecture sur un support qui a changé entre-temps.
+    # Do not read media that has changed in the meantime.
     media_info "$device" && media_present && [[ "$MEDIA_SEQ" == "$sequence" ]] || return 1
     mount_info "$device" && [[ "$MOUNT_ID" == "$expected_id" ]] || return 1
-    # Le fichier de configuration doit être un fichier normal à la racine.
+    # The configuration must be a regular file at the root of the media.
     [[ -f "$file" && ! -L "$file" && -r "$file" ]] || {
         log "No readable $GAME_FILE_NAME on $device."
         return 1
     }
     log "Reading: $file"
-    # Limite la quantité de données lues. Ne charge jamais les autres fichiers.
+    # Limit the amount of data read. Never load other files.
     content="$(timeout 20s head -c "$((MAX_BYTES + 1))" -- "$file")" || {
         log "Read failed: $file"
         return 1
@@ -244,18 +244,18 @@ collect_targets() (
     }
     mount_info "$device" && [[ "$MOUNT_ID" == "$expected_id" ]] || return 1
 
-    # Si le lanceur a monté la disquette, il la libère avant tout lancement.
+    # If the launcher mounted the floppy, unmount it before launching any target.
     cleanup_mount || return 1
     read_targets <<< "$content"
 )
 
 # ------------------------------------------------------------
-# Validation des cibles et lancement
+# Target validation and launching
 # ------------------------------------------------------------
 
-# Vérifie le stockage réel de la cible après résolution des liens symboliques.
-# Politique conservatrice : stockage bloc fixe uniquement, pas de réseau,
-# de tmpfs, d'USB, de loop, ni de périphérique annoncé comme amovible/hotplug.
+# Check the underlying storage after resolving symbolic links.
+# Conservative policy: fixed block storage only; no network storage,
+# tmpfs, USB, loop devices, or devices marked removable/hotpluggable.
 fixed_local_path() {
     local path="$1" majmin chain type rm hotplug transport fixed=0
     majmin="$(findmnt -rn -T "$path" -o MAJ:MIN 2>/dev/null)" || return 1
@@ -290,10 +290,10 @@ approved_local_path() {
     return 1
 }
 
-# Une unité transitoire par application, indépendante du démon.
-# ExitType=cgroup conserve les processus enfants si le lanceur initial se termine.
-# PartOf ferme ces unités à la fermeture de la session graphique, pas à l’arrêt du démon.
-# Les arguments restent littéraux : aucune expansion des variables par systemd.
+# One transient unit per application, independent of the daemon.
+# ExitType=cgroup keeps child processes alive when the initial launcher exits.
+# PartOf stops these units on graphical logout, not when the daemon stops.
+# Keep arguments literal: no environment variable expansion by systemd.
 run_application() {
     if systemd-run --user --quiet --collect --service-type=exec \
         --property=ExitType=cgroup \
@@ -308,7 +308,7 @@ run_application() {
     return 1
 }
 
-# Aucun eval, source, argument shell ou chmod d'un programme cible.
+# Never eval, source, pass shell commands, or chmod a target program.
 launch_target() {
     local target="$1" path opener
     [[ "$target" != *[[:cntrl:]]* ]] || { log "Rejected control characters."; return 1; }
@@ -333,7 +333,7 @@ launch_target() {
         log "Rejected target: $target"
         return 1
     fi
-    # Retourne une demande de lancement, pas la preuve que l'application a démarré.
+    # Report a submitted launch request, not proof that the application opened.
     return 0
 }
 
@@ -350,7 +350,7 @@ dispatch_targets() {
 }
 
 # ------------------------------------------------------------
-# CLI : lancement manuel et status
+# CLI: manual launch and status
 # ------------------------------------------------------------
 
 manual_action() {
@@ -376,13 +376,13 @@ manual_action() {
 }
 
 # ------------------------------------------------------------
-# Daemon : événements udev, sans polling du lecteur
+# Daemon: udev events without polling the drive
 # ------------------------------------------------------------
 
 declare -A LAST_SEQ=()
 declare -A LAST_MOUNT=()
 
-# Réévalue l'état courant plutôt que de faire confiance à un événement ancien.
+# Recheck the current state instead of trusting an old event.
 handle_event() {
     local action="$1" device="$2" sequence old_mount current_mount targets
     [[ "$device" == /dev/* ]] || return 0
@@ -428,7 +428,7 @@ run_daemon() {
     exec 9>"$RUNTIME/floppygamelauncher-daemon.lock" || return 1
     flock -n 9 || { log "Daemon already running."; return 1; }
 
-    # L'écoute est démarrée avant l'inventaire initial.
+    # Start listening before taking the initial inventory.
     coproc FGL_MONITOR { exec stdbuf -oL udevadm monitor --udev --property --subsystem-match=block 9>&-; }
     MONITOR_PID="${FGL_MONITOR_PID:-}"
     monitor_fd="${FGL_MONITOR[0]:-}"
@@ -436,7 +436,7 @@ run_daemon() {
     trap 'kill "$MONITOR_PID" 2>/dev/null || true; wait "$MONITOR_PID" 2>/dev/null || true' EXIT
     trap 'log "Stopping floppy monitor."; exit 0' INT TERM
 
-    # Au démarrage, mémorise les supports présents sans les lancer.
+    # On startup, record existing media without launching them.
     while IFS= read -r device; do
         media_info "$device" || continue
         LAST_SEQ[$device]="$MEDIA_SEQ"
@@ -462,7 +462,7 @@ run_daemon() {
 }
 
 # ------------------------------------------------------------
-# Journal du service utilisateur
+# User service journal
 # ------------------------------------------------------------
 
 show_log() {
@@ -485,7 +485,7 @@ show_log() {
 }
 
 # ------------------------------------------------------------
-# Entrée
+# Entry point
 # ------------------------------------------------------------
 
 main() {
