@@ -1,0 +1,30 @@
+#compdef floppydisklinux
+# Zsh completion for FloppyGameLauncher.
+local -a options
+case "$CURRENT" in
+    2)
+        options=(
+            '-r:Launch targets'
+            '--launch:Launch targets'
+            '-s:Show floppy status'
+            '--status:Show floppy status'
+            '-d:Run the daemon'
+            '--daemon:Run the daemon'
+            '-l:Show journal entries'
+            '--log:Show journal entries'
+            '-lf:Follow the journal'
+            '-v:Show version'
+            '--version:Show version'
+            '-h:Show help'
+            '--help:Show help'
+        )
+        ;;
+    3)
+        case "${words[2]}" in
+            -l|--log) options=('-f:Follow the journal' '--follow:Follow the journal') ;;
+            *) return 1 ;;
+        esac
+        ;;
+    *) return 1 ;;
+esac
+_describe 'FloppyGameLauncher option' options
