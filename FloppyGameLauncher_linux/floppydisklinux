@@ -4,7 +4,7 @@
 ###################################
 set -uo pipefail
 
-VERSION="0.6.1"
+VERSION="0.6.2"
 SERVICE_UNIT="floppygamelauncher.service"
 GAME_FILE_NAME="game.txt"
 MAX_BYTES=65536
