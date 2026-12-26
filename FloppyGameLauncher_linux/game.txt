@@ -1,9 +1,16 @@
-target=steam://rungameid/12345
-target=com.epicgames.launcher://apps/NOM_DU_JEU?action=launch&silent=true
-target=C:\Games\MonJeu\game.exe
-target=https://url.com
+# FloppyGameLauncher - Linux
+# Edit or uncomment the target= lines you want to use.
+# Multiple targets are supported. Each active line is launched.
+# Comments and empty lines are ignored.
 
-########################################################
-#  modify the one you're using                         #
-#  Keep only ONE target= line and delete the others!   #
-########################################################
+# Website
+target=https://www.wikipedia.org/
+
+# Steam game (replace the ID with your game ID)
+# target=steam://rungameid/730
+
+# Local executable (must be approved in allowed-targets.txt)
+# target=/usr/bin/konsole
+
+# Local folder (must also be approved)
+# target=/home/user/Games
