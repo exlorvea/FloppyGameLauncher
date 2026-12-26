@@ -17,8 +17,11 @@ for cmd in bash cat lsblk findmnt udevadm udisksctl xdg-open realpath head timeo
 done
 [[ ${HOME:-} == /* && -d "$HOME" ]] || die "Invalid HOME."
 config="${XDG_CONFIG_HOME:-$HOME/.config}"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+bash_data="${BASH_COMPLETION_USER_DIR:-$data/bash-completion}"
 runtime="${XDG_RUNTIME_DIR:-}"
 [[ "$config" == /* ]] || die "XDG_CONFIG_HOME must be absolute."
+[[ "$data" == /* && "$bash_data" == /* ]] || die "Completion directories must be absolute."
 [[ "$runtime" == /* && -d "$runtime" && -O "$runtime" ]] || die "No valid XDG_RUNTIME_DIR."
 
 # The launcher uses systemd-run --expand-environment=no (systemd 254+).
@@ -32,11 +35,19 @@ source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 program="$HOME/.local/bin/floppydisklinux"
 unit="floppygamelauncher.service"
 unit_path="$config/systemd/user/$unit"
-for file in "$source_dir/floppydisklinux" "$source_dir/$unit"; do
+bash_completion="$bash_data/completions/floppydisklinux.bash"
+zsh_completion="$data/zsh/site-functions/_floppydisklinux"
+
+# Install completion files without modifying shell startup files.
+sources=("$source_dir/floppydisklinux" "$source_dir/$unit" "$source_dir/floppydisklinux.bash" "$source_dir/_floppydisklinux")
+destinations=("$program" "$unit_path" "$bash_completion" "$zsh_completion")
+modes=(755 644 644 644)
+for file in "${sources[@]}"; do
     [[ -f "$file" && -r "$file" ]] || die "Missing installation file: $file"
 done
 bash -n "$source_dir/floppydisklinux" || die "Invalid launcher script."
-for file in "$program" "$unit_path"; do
+bash -n "$source_dir/floppydisklinux.bash" || die "Invalid Bash completion."
+for file in "${destinations[@]}"; do
     [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || die "Unexpected destination: $file"
 done
 
@@ -55,7 +66,7 @@ if systemctl --user is-active --quiet "$unit"; then old_active=1; fi
 backup="$(mktemp -d "$runtime/fgl-install.XXXXXX")"
 changed=0
 finish() {
-    local rc=$? failed=0
+    local rc=$? failed=0 i
     trap - EXIT INT TERM
     if (( rc != 0 && changed )); then
         printf 'Installation failed; restoring previous files and service state.\n' >&2
@@ -63,16 +74,13 @@ finish() {
         if [[ "$old_enabled" != enabled && -f "$unit_path" ]]; then
             systemctl --user disable "$unit" >/dev/null 2>&1 || failed=1
         fi
-        if [[ -f "$backup/program" ]]; then
-            cp -p -- "$backup/program" "$program" || failed=1
-        else
-            rm -f -- "$program" || failed=1
-        fi
-        if [[ -f "$backup/unit" ]]; then
-            cp -p -- "$backup/unit" "$unit_path" || failed=1
-        else
-            rm -f -- "$unit_path" || failed=1
-        fi
+        for i in "${!destinations[@]}"; do
+            if [[ -f "$backup/$i" ]]; then
+                cp -p -- "$backup/$i" "${destinations[i]}" || failed=1
+            else
+                rm -f -- "${destinations[i]}" || failed=1
+            fi
+        done
         systemctl --user daemon-reload || failed=1
         if [[ "$old_enabled" == enabled ]]; then
             systemctl --user enable "$unit" || failed=1
@@ -82,7 +90,9 @@ finish() {
     if (( failed )); then
         printf 'Rollback incomplete. Backup retained at %s\n' "$backup" >&2
     else
-        rm -f -- "$backup/program" "$backup/unit"
+        for i in "${!destinations[@]}"; do
+            rm -f -- "$backup/$i"
+        done
         rmdir -- "$backup"
     fi
     exit "$rc"
@@ -90,8 +100,9 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-[[ ! -f "$program" ]] || cp -p -- "$program" "$backup/program"
-[[ ! -f "$unit_path" ]] || cp -p -- "$unit_path" "$backup/unit"
+for i in "${!destinations[@]}"; do
+    [[ ! -f "${destinations[i]}" ]] || cp -p -- "${destinations[i]}" "$backup/$i"
+done
 
 # Stop the old managed daemon before replacing the launcher.
 changed=1
@@ -104,8 +115,9 @@ exec 7>"$runtime/floppygamelauncher-daemon.lock"
 flock -n 7 || die "Another daemon is running. Stop it and retry."
 exec 7>&-
 
-install -Dm755 -- "$source_dir/floppydisklinux" "$program"
-install -Dm644 -- "$source_dir/$unit" "$unit_path"
+for i in "${!destinations[@]}"; do
+    install -D -m "${modes[i]}" -- "${sources[i]}" "${destinations[i]}"
+done
 systemctl --user daemon-reload
 systemctl --user enable --now "$unit"
 systemctl --user is-active --quiet "$unit" || die "The service did not start."
@@ -114,3 +126,9 @@ printf '\nInstalled: '
 "$program" --version
 printf 'User service enabled and started. Existing configuration preserved.\n'
 printf 'Launcher: %s\nView logs: %s --log\n' "$program" "$program"
+
+printf 'Bash completion: %s\nZsh completion: %s\n' "$bash_completion" "$zsh_completion"
+if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
+    printf 'Add ~/.local/bin to your shell PATH to use floppydisklinux by name.\n'
+fi
+printf 'See LINUX.md for shell completion setup.\n'
