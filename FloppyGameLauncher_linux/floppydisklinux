@@ -4,7 +4,7 @@
 ###################################
 set -uo pipefail
 
-VERSION="0.6.0"
+VERSION="0.6.1"
 SERVICE_UNIT="floppygamelauncher.service"
 GAME_FILE_NAME="game.txt"
 MAX_BYTES=65536
@@ -23,13 +23,13 @@ Usage:
     floppydisklinux [OPTION]
 
 Options:
-    --launch       Manually launch targets from the inserted floppy.
-    --status       Show the targets on the inserted floppy.
-    --daemon       Watch for new media; Ctrl+C to stop.
-    --log          Show the latest 100 service journal entries.
-    --log --follow Follow the service journal in real time.
-    --version      Show version information.
-    --help         Show this help message.
+    -r,  --launch        Manually launch targets from the inserted floppy.
+    -s,  --status        Show the targets on the inserted floppy.
+    -d,  --daemon        Watch for new media; Ctrl+C to stop.
+    -l,  --log           Show the latest 100 service journal entries.
+    -lf, --log --follow  Follow the service journal in real time.
+    -v,  --version       Show version information.
+    -h,  --help          Show this help message.
 
 game.txt format:
 
@@ -671,14 +671,15 @@ run_daemon() {
 
 show_log() {
     local -a args=(--user --unit="$SERVICE_UNIT" --lines=100 --no-pager --output=cat)
-    case "${1:-}" in
-        "") ;;
-        --follow) args+=(--follow) ;;
-        *) printf 'Usage: floppydisklinux --log [--follow]\n' >&2; return 2 ;;
-    esac
     if (( $# > 1 )); then
-        printf 'Usage: floppydisklinux --log [--follow]\n' >&2
+        printf 'Usage: floppydisklinux -l|--log [-f|--follow] (or -lf)\n' >&2
         return 2
+    fi
+    if (( $# == 1 )); then
+        case "$1" in
+            -f|--follow) args+=(--follow) ;;
+            *) printf 'Usage: floppydisklinux -l|--log [-f|--follow] (or -lf)\n' >&2; return 2 ;;
+        esac
     fi
     command -v journalctl >/dev/null 2>&1 || { log "Missing dependency: journalctl"; return 1; }
     if (( EUID == 0 )); then
@@ -693,13 +694,28 @@ show_log() {
 # ------------------------------------------------------------
 
 main() {
+    # Only the log command accepts a second option.
     case "${1:-}" in
-        --help|-h|"") show_help ;;
-        --version) printf 'FloppyGameLauncher Linux v%s\n' "$VERSION" ;;
-        --status) check_dependencies status && manual_action status ;;
-        --launch) check_dependencies launch && manual_action launch ;;
-        --daemon) check_dependencies daemon && run_daemon ;;
-        --log) shift; show_log "$@" ;;
+        -l|--log) shift; show_log "$@"; return $? ;;
+        -lf)
+            if (( $# != 1 )); then
+                printf 'Usage: floppydisklinux -lf\n' >&2
+                return 2
+            fi
+            show_log --follow
+            return $?
+            ;;
+    esac
+    if (( $# > 1 )); then
+        printf 'Unexpected arguments. Use --help.\n' >&2
+        return 2
+    fi
+    case "${1:-}" in
+        -h|--help|"") show_help ;;
+        -v|--version) printf 'FloppyGameLauncher Linux v%s\n' "$VERSION" ;;
+        -s|--status) check_dependencies status && manual_action status ;;
+        -r|--launch) check_dependencies launch && manual_action launch ;;
+        -d|--daemon) check_dependencies daemon && run_daemon ;;
         *) printf 'Unknown option: %s\nUse --help.\n' "$1" >&2; return 2 ;;
     esac
 }
