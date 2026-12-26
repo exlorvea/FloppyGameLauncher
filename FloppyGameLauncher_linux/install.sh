@@ -5,14 +5,19 @@ set -euo pipefail
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
 if [[ ${1:-} == --help && $# == 1 ]]; then
-    printf 'Usage: bash ./install.sh\nInstalls or updates the launcher and enables its user service.\nExisting configuration and approved targets are preserved. No sudo.\n'
+    printf 'Usage: bash ./install.sh [--no-completion-setup]\nInstalls or updates the launcher and enables its user service.\nEnables shell completion by default; skip startup-file changes with --no-completion-setup.\nExisting configuration and approved targets are preserved. No sudo.\n'
     exit 0
 fi
-(( $# == 0 )) || die "Use --help for usage."
+completion_setup=1
+if [[ ${1:-} == --no-completion-setup && $# == 1 ]]; then
+    completion_setup=0
+else
+    (( $# == 0 )) || die "Use --help for usage."
+fi
 (( EUID != 0 )) || die "Run as your desktop user, not root."
 
 # Check dependencies before changing anything.
-for cmd in bash cat lsblk findmnt udevadm udisksctl xdg-open realpath head timeout flock stdbuf systemctl systemd-run journalctl install dirname mktemp cp rm rmdir; do
+for cmd in bash cat lsblk findmnt udevadm udisksctl xdg-open realpath head timeout flock stdbuf systemctl systemd-run journalctl install dirname mktemp cp rm rmdir mv; do
     command -v "$cmd" >/dev/null 2>&1 || die "Missing dependency: $cmd"
 done
 [[ ${HOME:-} == /* && -d "$HOME" ]] || die "Invalid HOME."
@@ -32,13 +37,16 @@ systemctl --user show-environment >/dev/null || die "User systemd manager is una
 systemctl --user is-active --quiet graphical-session.target || die "Run from an active graphical user session."
 
 source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+[[ -f "$source_dir/shell-completion-setup.sh" && -r "$source_dir/shell-completion-setup.sh" ]] || die "Missing shell-completion-setup.sh."
+bash -n "$source_dir/shell-completion-setup.sh" || die "Invalid shell completion helper."
+source "$source_dir/shell-completion-setup.sh"
 program="$HOME/.local/bin/floppydisklinux"
 unit="floppygamelauncher.service"
 unit_path="$config/systemd/user/$unit"
 bash_completion="$bash_data/completions/floppydisklinux.bash"
 zsh_completion="$data/zsh/site-functions/_floppydisklinux"
 
-# Install completion files without modifying shell startup files.
+# Install completion definitions. Enable startup hooks only after a successful service installation.
 sources=("$source_dir/floppydisklinux" "$source_dir/$unit" "$source_dir/floppydisklinux.bash" "$source_dir/_floppydisklinux")
 destinations=("$program" "$unit_path" "$bash_completion" "$zsh_completion")
 modes=(755 644 644 644)
@@ -131,4 +139,11 @@ printf 'Bash completion: %s\nZsh completion: %s\n' "$bash_completion" "$zsh_comp
 if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
     printf 'Add ~/.local/bin to your shell PATH to use floppydisklinux by name.\n'
 fi
-printf 'See LINUX.md for shell completion setup.\n'
+# Completion setup is best-effort; do not undo a working service for a shell configuration issue.
+changed=0
+if (( completion_setup )); then
+    setup_shell_completion add
+    printf 'Open a new terminal to load completion. See LINUX.md for manual setup if needed.\n'
+else
+    printf 'Shell startup files left untouched. See LINUX.md for manual setup.\n'
+fi
