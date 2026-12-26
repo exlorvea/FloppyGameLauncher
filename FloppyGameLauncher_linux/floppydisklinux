@@ -4,7 +4,7 @@
 ###################################
 set -uo pipefail
 
-VERSION="0.5.0"
+VERSION="0.6.0"
 SERVICE_UNIT="floppygamelauncher.service"
 GAME_FILE_NAME="game.txt"
 MAX_BYTES=65536
@@ -38,12 +38,17 @@ game.txt format:
     target=https://example.org
     target=/usr/bin/konsole
 
+game.txt must be a regular text file no larger than ${MAX_BYTES} bytes, with no NUL bytes.
 Auto-mounts are temporary, read-only and noexec.
-Existing mounts are not unmounted by this program.
+Existing mounts are read without modification and are not unmounted by this program.
+If mount ownership is uncertain, no automatic launch is attempted.
+Manual commands use the first reader with readable targets.
 The daemon waits for a new insertion; use --launch for a disk already present.
 Local paths must be absolute, on fixed local storage, and explicitly approved
 (one canonical path per line in $ALLOWLIST).
 Only HTTP(S) and Steam game-ID URIs are accepted.
+HTTP(S) URLs must have a host and valid percent escapes; userinfo, raw unsafe
+characters and ambiguous authorities are rejected. Use trusted media.
 Launches use independent systemd user services (systemd 254 or later).
 The graphical user session must be available; never run as root.
 --log reads the installed daemon service journal; manual commands log to the terminal.
@@ -51,13 +56,18 @@ EOF
 }
 
 log() {
-    printf '[%(%F %T)T] %s\n' -1 "$*" >&2
+    local message="$*"
+    # Prevent control characters from forging log lines or terminal escapes.
+    if [[ "$message" == *[[:cntrl:]]* ]]; then
+        printf -v message '%q' "$message"
+    fi
+    printf '[%(%F %T)T] %s\n' -1 "$message" >&2
 }
 
 check_dependencies() {
     local mode="${1:-}" cmd
     local missing=0
-    local -a deps=(lsblk findmnt udevadm udisksctl xdg-open realpath head timeout flock stdbuf)
+    local -a deps=(lsblk findmnt udevadm udisksctl xdg-open realpath head timeout flock stdbuf mktemp rm)
     if [[ "$mode" == launch || "$mode" == daemon ]]; then
         deps+=(systemd-run)
     fi
@@ -72,7 +82,7 @@ check_dependencies() {
         log "Run this program as your desktop user, not root."
         return 1
     fi
-    if [[ -z "$RUNTIME" || ! -d "$RUNTIME" || ! -O "$RUNTIME" ]]; then
+    if [[ "$RUNTIME" != /* || ! -d "$RUNTIME" || ! -O "$RUNTIME" ]]; then
         log "No valid XDG_RUNTIME_DIR. Run from your user session."
         return 1
     fi
@@ -139,12 +149,12 @@ mount_info() {
 
 mount_floppy() {
     log "Mounting $1 (ro,noexec)."
-    timeout 30s udisksctl mount -b "$1" --options ro,noexec --no-user-interaction >&2
+    timeout --kill-after=3s 30s udisksctl mount -b "$1" --options ro,noexec --no-user-interaction >&2
 }
 
 unmount_floppy() {
     log "Unmounting $1."
-    timeout 30s udisksctl unmount -b "$1" --no-user-interaction >&2
+    timeout --kill-after=3s 30s udisksctl unmount -b "$1" --no-user-interaction >&2
 }
 
 read_targets() {
@@ -166,21 +176,67 @@ read_targets() {
 # Write only targets to stdout; send logs to stderr.
 collect_targets() (
     local device="$1" sequence="$2" stale_id="${3:-}"
-    local own_id="" expected_id="" content file rc=0 opts
+    local own_id="" expected_id="" candidate_id="" content="" file rc=0 opts
+    local snapshot="" mount_pending=0 unmount_pending=0
     local LC_ALL=C
 
-    # Never unmount a filesystem that was not mounted by this call.
+    # Only unmount a mount that we can still identify as ours.
+    # Never unmount a different mount or a newly inserted disk.
     cleanup_mount() {
-        [[ -n "$own_id" ]] || return 0
-        if mount_info "$device" && [[ "$MOUNT_ID" == "$own_id" ]]; then
-            unmount_floppy "$device" || {
-                log "Unmount failed; do not remove the disk until it is safely unmounted."
-                return 1
-            }
+        local saved_id="$own_id" query_rc=0
+        [[ -n "$saved_id" ]] || return 0
+        mount_info "$device" || query_rc=$?
+        if (( query_rc == 1 )); then
+            own_id=""
+            return 0
         fi
+        if (( query_rc != 0 )) || [[ "$MOUNT_ID" != "$saved_id" ]]; then
+            own_id=""
+            log "Mount identity changed or is ambiguous on $device; leaving it untouched."
+            return 1
+        fi
+        if ! media_info "$device" || [[ "$MEDIA_SEQ" != "$sequence" ]]; then
+            own_id=""
+            log "Media changed or cannot be verified on $device; leaving mount untouched."
+            return 1
+        fi
+        if ! mount_info "$device" || [[ "$MOUNT_ID" != "$saved_id" ]]; then
+            own_id=""
+            log "Mount changed before unmounting on $device; leaving it untouched."
+            return 1
+        fi
+        unmount_pending=1
         own_id=""
+        if ! unmount_floppy "$device"; then
+            unmount_pending=0
+            log "Unmount failed; do not remove the disk until it is safely unmounted."
+            return 1
+        fi
+        unmount_pending=0
+        query_rc=0
+        mount_info "$device" || query_rc=$?
+        if (( query_rc == 2 )) || { (( query_rc == 0 )) && [[ "$MOUNT_ID" == "$saved_id" ]]; }; then
+            log "Unmount could not be verified on $device; discarding targets."
+            return 1
+        fi
+        return 0
     }
-    trap 'cleanup_mount || true' EXIT
+
+    finish_collect() {
+        # A failed or interrupted mount request can have completed asynchronously.
+        # Its ownership is unknown, so report it rather than unmounting it.
+        if (( mount_pending )) && [[ -z "$own_id" ]]; then
+            log "Mount request interrupted or unverified on $device; check for a remaining mount."
+        fi
+        if (( unmount_pending )); then
+            log "Unmount request interrupted on $device; check the mount before removing the disk."
+        fi
+        if [[ -n "$snapshot" ]]; then
+            rm -f -- "$snapshot" || log "Could not remove temporary configuration snapshot."
+        fi
+        cleanup_mount || true
+    }
+    trap finish_collect EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
@@ -200,23 +256,43 @@ collect_targets() (
                 log "Possible stale mount on $device; unmount it safely before retrying."
                 return 1
             fi
+            # Existing desktop mounts may be writable. We only read them.
             log "Using existing mount: $MOUNT_POINT"
             ;;
         1)
-            if mount_floppy "$device"; then
-                mount_info "$device" || { log "Mount could not be verified."; return 1; }
-                own_id="$MOUNT_ID"
-                opts="$(findmnt -rn -S "$device" -o OPTIONS 2>/dev/null)" || return 1
-                if [[ ",$opts," != *,ro,* || ",$opts," != *,noexec,* ]]; then
-                    log "Required read-only/noexec options not found; refusing to read."
-                    return 1
+            mount_pending=1
+            if ! mount_floppy "$device"; then
+                # A desktop automount or delayed UDisks request may have won the race.
+                # Do not assume ownership or launch from this ambiguous state.
+                if mount_info "$device"; then
+                    log "Mount appeared after a failed request on $device; leaving it untouched. Use --launch to retry."
+                else
+                    log "Mount failed on $device; check for a remaining mount before removing the disk."
                 fi
-            else
-                # KDE may have mounted the media between the two operations.
-                mount_info "$device" || return 1
-                [[ -z "$stale_id" || "$MOUNT_ID" != "$stale_id" ]] || return 1
-                log "Using mount created by another process: $MOUNT_POINT"
+                mount_pending=0
+                return 1
             fi
+            if ! media_info "$device" || ! media_present || [[ "$MEDIA_SEQ" != "$sequence" ]]; then
+                log "Media changed during mounting; discarding targets."
+                return 1
+            fi
+            mount_info "$device" || { log "Mount could not be verified."; return 1; }
+            candidate_id="$MOUNT_ID"
+            opts="$(findmnt -rn -S "$device" -o OPTIONS 2>/dev/null)" || {
+                log "Could not verify mount options on $device."
+                return 1
+            }
+            if [[ "$opts" == *$'\n'* || ",$opts," != *,ro,* || ",$opts," != *,noexec,* ]]; then
+                log "Required read-only/noexec options not found; refusing to read or claim ownership."
+                return 1
+            fi
+            mount_info "$device" && [[ "$MOUNT_ID" == "$candidate_id" ]] &&
+                media_info "$device" && media_present && [[ "$MEDIA_SEQ" == "$sequence" ]] || {
+                log "Mount or media changed during verification; discarding targets."
+                return 1
+            }
+            own_id="$candidate_id"
+            mount_pending=0
             ;;
         *) log "Ambiguous mount on $device; skipping."; return 1 ;;
     esac
@@ -224,25 +300,54 @@ collect_targets() (
     expected_id="$MOUNT_ID"
     file="$MOUNT_POINT/$GAME_FILE_NAME"
     # Do not read media that has changed in the meantime.
-    media_info "$device" && media_present && [[ "$MEDIA_SEQ" == "$sequence" ]] || return 1
-    mount_info "$device" && [[ "$MOUNT_ID" == "$expected_id" ]] || return 1
+    media_info "$device" && media_present && [[ "$MEDIA_SEQ" == "$sequence" ]] || {
+        log "Media changed before reading; discarding targets."
+        return 1
+    }
+    mount_info "$device" && [[ "$MOUNT_ID" == "$expected_id" ]] || {
+        log "Mount changed before reading; discarding targets."
+        return 1
+    }
     # The configuration must be a regular file at the root of the media.
     [[ -f "$file" && ! -L "$file" && -r "$file" ]] || {
         log "No readable $GAME_FILE_NAME on $device."
         return 1
     }
     log "Reading: $file"
-    # Limit the amount of data read. Never load other files.
-    content="$(timeout 20s head -c "$((MAX_BYTES + 1))" -- "$file")" || {
-        log "Read failed: $file"
+
+    # Take a bounded, private snapshot before decoding the text.
+    # Bash command substitution would drop NUL and trailing newline bytes.
+    snapshot="$(mktemp "$RUNTIME/fgl-game.XXXXXXXX")" || {
+        log "Cannot create a temporary configuration snapshot."
         return 1
     }
-    (( ${#content} <= MAX_BYTES )) || { log "Configuration too large."; return 1; }
+    if ! timeout --kill-after=3s 20s head -c "$((MAX_BYTES + 1))" -- "$file" > "$snapshot"; then
+        log "Read failed: $file"
+        return 1
+    fi
+    # In the C locale, read counts bytes. Success means NUL or the byte limit;
+    # normal EOF before the limit returns 1 and preserves trailing newlines.
+    if IFS= read -r -d '' -n "$((MAX_BYTES + 1))" content < "$snapshot"; then
+        if (( ${#content} > MAX_BYTES )); then
+            log "Configuration too large (maximum $MAX_BYTES bytes)."
+        else
+            log "Configuration contains a NUL byte; refusing to read."
+        fi
+        return 1
+    else
+        rc=$?
+        (( rc == 1 )) || { log "Could not decode configuration snapshot."; return 1; }
+    fi
+    rm -f -- "$snapshot" || { log "Could not remove configuration snapshot."; return 1; }
+    snapshot=""
     media_info "$device" && media_present && [[ "$MEDIA_SEQ" == "$sequence" ]] || {
         log "Media changed during reading; discarding targets."
         return 1
     }
-    mount_info "$device" && [[ "$MOUNT_ID" == "$expected_id" ]] || return 1
+    mount_info "$device" && [[ "$MOUNT_ID" == "$expected_id" ]] || {
+        log "Mount changed during reading; discarding targets."
+        return 1
+    }
 
     # If the launcher mounted the floppy, unmount it before launching any target.
     cleanup_mount || return 1
@@ -257,37 +362,111 @@ collect_targets() (
 # Conservative policy: fixed block storage only; no network storage,
 # tmpfs, USB, loop devices, or devices marked removable/hotpluggable.
 fixed_local_path() {
-    local path="$1" majmin chain type rm hotplug transport fixed=0
-    majmin="$(findmnt -rn -T "$path" -o MAJ:MIN 2>/dev/null)" || return 1
-    [[ "$majmin" =~ ^[0-9]+:[0-9]+$ ]] || return 1
-    chain="$(lsblk -snr -o TYPE,RM,HOTPLUG,TRAN "/dev/block/$majmin" 2>/dev/null)" || return 1
-    [[ -n "$chain" ]] || return 1
+    local path="$1" label="$2" majmin chain type rm hotplug transport fixed=0
+    majmin="$(findmnt -rn -T "$path" -o MAJ:MIN 2>/dev/null)" || {
+        log "Rejected $label: cannot identify the filesystem."
+        return 1
+    }
+    [[ "$majmin" =~ ^[0-9]+:[0-9]+$ ]] || {
+        log "Rejected $label: filesystem identity is ambiguous."
+        return 1
+    }
+    chain="$(lsblk -snr -o TYPE,RM,HOTPLUG,TRAN "/dev/block/$majmin" 2>/dev/null)" || {
+        log "Rejected $label: storage is not a verifiable local block device."
+        return 1
+    }
+    [[ -n "$chain" ]] || { log "Rejected $label: storage chain is empty."; return 1; }
     while read -r type rm hotplug transport; do
-        [[ "$rm" == 0 && "$hotplug" == 0 ]] || return 1
+        if [[ "$rm" == 1 || "$hotplug" == 1 ]]; then
+            log "Rejected $label: storage is removable or hotpluggable."
+            return 1
+        fi
+        if [[ "$rm" != 0 || "$hotplug" != 0 ]]; then
+            log "Rejected $label: cannot verify removable/hotplug properties."
+            return 1
+        fi
         case "$type:$transport" in
-            loop:*|rom:*|*:*usb*|*:*mmc*|*:*fc*|*:*iscsi*|*:*sas*) return 1 ;;
+            loop:*|rom:*|*:*usb*|*:*mmc*|*:*fc*|*:*iscsi*|*:*sas*)
+                log "Rejected $label: storage type or transport is not approved."
+                return 1
+                ;;
             disk:*) fixed=1 ;;
         esac
     done <<< "$chain"
-    (( fixed == 1 ))
+    (( fixed == 1 )) || { log "Rejected $label: no fixed underlying disk."; return 1; }
 }
 
 approved_local_path() {
-    local requested="$1" path allow entry
-    [[ "$requested" == /* ]] || return 1
-    path="$(realpath -e -- "$requested" 2>/dev/null)" || return 1
-    [[ "$path" != *[[:cntrl:]]* ]] || return 1
-    fixed_local_path "$path" || return 1
-    allow="$(realpath -e -- "$ALLOWLIST" 2>/dev/null)" || return 1
-    [[ -f "$allow" && -O "$allow" ]] || return 1
-    fixed_local_path "$allow" || return 1
+    local requested="$1" path allow entry quoted
+    printf -v quoted '%q' "$requested"
+    [[ "$requested" == /* ]] || {
+        log "Rejected target: $quoted (absolute local path required)."
+        return 1
+    }
+    # NUL-delimited realpath preserves trailing newlines in filenames.
+    # Never let command substitution silently alter the canonical path.
+    if ! IFS= read -r -d '' path < <(realpath -ez -- "$requested" 2>/dev/null); then
+        log "Rejected target: $quoted (path does not exist or cannot be resolved)."
+        return 1
+    fi
+    [[ "$path" != *[[:cntrl:]]* ]] || {
+        log "Rejected target: $quoted (canonical path contains control characters)."
+        return 1
+    }
+    fixed_local_path "$path" "target $quoted" || return 1
+    if ! IFS= read -r -d '' allow < <(realpath -ez -- "$ALLOWLIST" 2>/dev/null); then
+        log "Rejected target: $quoted (approval list missing or cannot be resolved)."
+        return 1
+    fi
+    [[ "$allow" != *[[:cntrl:]]* && -f "$allow" && -r "$allow" && -O "$allow" ]] || {
+        log "Rejected target: $quoted (approval list must be a readable regular file owned by you)."
+        return 1
+    }
+    fixed_local_path "$allow" "approval list for $quoted" || return 1
     while IFS= read -r entry || [[ -n "$entry" ]]; do
         [[ "$entry" == "$path" ]] && {
             printf '%s\n' "$path"
             return 0
         }
     done < "$allow"
+    log "Rejected target: $quoted (canonical path not in the approval list)."
     return 1
+}
+
+# A conservative HTTP(S) syntax filter, not a full URI or DNS validator.
+# Keep brackets for IPv6 literals and reject misleading or ambiguous authorities.
+valid_web_uri() {
+    local uri="$1" rest authority tail host port ipv6
+    [[ "$uri" == http://* || "$uri" == https://* ]] || return 1
+    [[ "$uri" != *[[:space:][:cntrl:]]* ]] || return 1
+    case "$uri" in
+        *'\'*|*'"'*|*"'"*|*'<'*|*'>'*|*'`'*|*'^'*|*'{'*|*'}'*|*'|'*) return 1 ;;
+    esac
+    [[ "$uri" =~ ^([^%]|%[[:xdigit:]]{2})+$ ]] || return 1
+    rest="${uri#*://}"
+    authority="${rest%%[/?#]*}"
+    tail="${rest:${#authority}}"
+    [[ -n "$authority" && "$authority" != *'@'* && "$authority" != *'%'* ]] || return 1
+    [[ "$tail" != *'['* && "$tail" != *']'* ]] || return 1
+    port=""
+    if [[ "$authority" == '['* ]]; then
+        [[ "$authority" =~ ^\[([[:xdigit:].:]+)\](:([0-9]+))?$ ]] || return 1
+        ipv6="${BASH_REMATCH[1]}"
+        [[ "$ipv6" == *:* ]] || return 1
+        port="${BASH_REMATCH[3]:-}"
+    else
+        [[ "$authority" != *'['* && "$authority" != *']'* ]] || return 1
+        host="${authority%%:*}"
+        [[ -n "$host" ]] || return 1
+        if [[ "$authority" == *:* ]]; then
+            port="${authority#*:}"
+            [[ "$port" =~ ^[0-9]+$ ]] || return 1
+        fi
+    fi
+    if [[ -n "$port" ]]; then
+        (( ${#port} <= 5 )) && (( 10#$port <= 65535 )) || return 1
+    fi
+    return 0
 }
 
 # One transient unit per application, independent of the daemon.
@@ -311,28 +490,43 @@ run_application() {
 # Never eval, source, pass shell commands, or chmod a target program.
 launch_target() {
     local target="$1" path opener
-    [[ "$target" != *[[:cntrl:]]* ]] || { log "Rejected control characters."; return 1; }
-    if [[ "$target" =~ ^steam://rungameid/[0-9]+$ ||
-          "$target" =~ ^https?://[^[:space:]]+$ ]]; then
-        log "Launching URI: $target"
-        opener="$(command -v xdg-open)" || return 1
-        run_application "$opener" "$target" || return 1
-    elif path="$(approved_local_path "$target")"; then
-        if [[ -f "$path" && -x "$path" ]]; then
-            log "Launching approved executable: $path"
-            run_application "$path" || return 1
-        elif [[ -d "$path" || -f "$path" ]]; then
-            log "Opening approved local path: $path"
-            opener="$(command -v xdg-open)" || return 1
-            run_application "$opener" "$path" || return 1
-        else
-            log "Rejected unsupported local path."
-            return 1
-        fi
-    else
-        log "Rejected target: $target"
-        return 1
-    fi
+    [[ "$target" != *[[:cntrl:]]* ]] || { log "Rejected target: control characters."; return 1; }
+    case "$target" in
+        steam://*)
+            [[ "$target" =~ ^steam://rungameid/[0-9]+$ ]] || {
+                log "Rejected target: $target (unsupported Steam URI; expected steam://rungameid/ID)."
+                return 1
+            }
+            ;;
+        http://*|https://*)
+            valid_web_uri "$target" || {
+                log "Rejected target: $target (invalid or ambiguous HTTP(S) URL)."
+                return 1
+            }
+            ;;
+        *)
+            if [[ "$target" =~ ^[a-zA-Z][a-zA-Z0-9+.-]*: ]]; then
+                log "Rejected target: $target (unsupported URI scheme)."
+                return 1
+            fi
+            path="$(approved_local_path "$target")" || return 1
+            if [[ -f "$path" && -x "$path" ]]; then
+                log "Launching approved executable: $path"
+                run_application "$path" || return 1
+            elif [[ -d "$path" || -f "$path" ]]; then
+                log "Opening approved local path: $path"
+                opener="$(command -v xdg-open)" || return 1
+                run_application "$opener" "$path" || return 1
+            else
+                log "Rejected target: $target (unsupported local file type)."
+                return 1
+            fi
+            return 0
+            ;;
+    esac
+    log "Launching URI: $target"
+    opener="$(command -v xdg-open)" || return 1
+    run_application "$opener" "$target" || return 1
     # Report a submitted launch request, not proof that the application opened.
     return 0
 }
@@ -382,6 +576,12 @@ manual_action() {
 declare -A LAST_SEQ=()
 declare -A LAST_MOUNT=()
 
+record_media_state() {
+    local device="$1" sequence="$2" mount="$3"
+    LAST_SEQ[$device]="$sequence"
+    LAST_MOUNT[$device]="$mount"
+}
+
 # Recheck the current state instead of trusting an old event.
 handle_event() {
     local action="$1" device="$2" sequence old_mount current_mount targets
@@ -399,12 +599,11 @@ handle_event() {
     current_mount=""
     if mount_info "$device"; then current_mount="$MOUNT_ID"; fi
     if [[ "${LAST_SEQ[$device]:-}" == "$sequence" ]]; then
-        LAST_MOUNT[$device]="$current_mount"
+        record_media_state "$device" "$sequence" "$current_mount"
         return 0
     fi
 
-    LAST_SEQ[$device]="$sequence"
-    LAST_MOUNT[$device]="$current_mount"
+    record_media_state "$device" "$sequence" "$current_mount"
     if ! media_present; then
         log "Media removed: $device (DISKSEQ=$sequence)."
         [[ -z "$current_mount" ]] || log "Existing mount remains; unmount it safely."
@@ -417,13 +616,14 @@ handle_event() {
     else
         log "No launch for this insertion. Use --launch to retry manually."
     fi
-    LAST_MOUNT[$device]=""
-    if mount_info "$device"; then LAST_MOUNT[$device]="$MOUNT_ID"; fi
+    current_mount=""
+    if mount_info "$device"; then current_mount="$MOUNT_ID"; fi
+    record_media_state "$device" "$sequence" "$current_mount"
     return 0
 }
 
 run_daemon() {
-    local device line action="" event_device="" monitor_fd
+    local device line action="" event_device="" monitor_fd monitor_read_fd sequence current_mount
     umask 077
     exec 9>"$RUNTIME/floppygamelauncher-daemon.lock" || return 1
     flock -n 9 || { log "Daemon already running."; return 1; }
@@ -434,18 +634,21 @@ run_daemon() {
     monitor_fd="${FGL_MONITOR[0]:-}"
     [[ -n "$MONITOR_PID" && -n "$monitor_fd" ]] || { log "Cannot start udev monitor."; return 1; }
     trap 'kill "$MONITOR_PID" 2>/dev/null || true; wait "$MONITOR_PID" 2>/dev/null || true' EXIT
+    # Duplicate the coprocess descriptor so EOF remains readable if it exits.
+    exec {monitor_read_fd}<&"$monitor_fd" || { log "Cannot open udev monitor stream."; return 1; }
     trap 'log "Stopping floppy monitor."; exit 0' INT TERM
 
     # On startup, record existing media without launching them.
     while IFS= read -r device; do
         media_info "$device" || continue
-        LAST_SEQ[$device]="$MEDIA_SEQ"
-        LAST_MOUNT[$device]=""
-        if mount_info "$device"; then LAST_MOUNT[$device]="$MOUNT_ID"; fi
+        sequence="$MEDIA_SEQ"
+        current_mount=""
+        if mount_info "$device"; then current_mount="$MOUNT_ID"; fi
+        record_media_state "$device" "$sequence" "$current_mount"
     done < <(floppy_devices)
     log "Monitoring floppy media events. Press Ctrl+C to stop."
 
-    while IFS= read -r -u "$monitor_fd" line; do
+    while IFS= read -r -u "$monitor_read_fd" line; do
         case "$line" in
             ACTION=*) action="${line#*=}" ;;
             DEVNAME=*) event_device="${line#*=}" ;;
@@ -457,6 +660,7 @@ run_daemon() {
                 ;;
         esac
     done
+    exec {monitor_read_fd}<&-
     log "udev monitor stopped."
     return 1
 }
