@@ -1,4 +1,4 @@
-#compdef floppydisklinux
+#compdef floppydisklinux 
 # Zsh completion for FloppyGameLauncher.
 local -a options
 case "$CURRENT" in
