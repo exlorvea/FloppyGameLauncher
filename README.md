@@ -25,7 +25,7 @@ Insert a **real floppy disk** containing a small text configuration file and aut
 
 [![Release](https://img.shields.io/github/v/release/exlorvea/FloppyGameLauncher?sort=semver)](https://github.com/exlorvea/FloppyGameLauncher/releases/latest)
 ![License](https://img.shields.io/github/license/exlorvea/FloppyGameLauncher)
-![Windows](https://img.shields.io/badge/Windows-Supported-0078D4)
+![Windows](https://img.shields.io/badge/Windows-1.0.0-0078D4?logo=windows&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-1.0.0-4EAA25)
 ![PowerShell](https://img.shields.io/badge/PowerShell-Windows-blue)
 ![Bash](https://img.shields.io/badge/Bash-Linux-4EAA25)
