@@ -3,7 +3,7 @@
 # Manage one guarded line per shell, preserving all other startup-file content.
 
 completion_warning() {
-    printf 'Warning: %s. See LINUX.md for manual completion setup.\n' "$*" >&2
+    printf 'Warning: %s. See README.md for manual completion setup.\n' "$*" >&2
 }
 
 completion_lines() {
