@@ -4,7 +4,7 @@
 ###################################
 set -uo pipefail
 
-VERSION="0.6.2"
+VERSION="0.7.0"
 SERVICE_UNIT="floppygamelauncher.service"
 GAME_FILE_NAME="game.txt"
 MAX_BYTES=65536
@@ -39,6 +39,7 @@ game.txt format:
     target=/usr/bin/konsole
 
 game.txt must be a regular text file no larger than ${MAX_BYTES} bytes, with no NUL bytes.
+LF and CRLF line endings and an initial UTF-8 BOM are supported.
 Auto-mounts are temporary, read-only and noexec.
 Existing mounts are read without modification and are not unmounted by this program.
 If mount ownership is uncertain, no automatic launch is attempted.
@@ -46,6 +47,7 @@ Manual commands use the first reader with readable targets.
 The daemon waits for a new insertion; use --launch for a disk already present.
 Local paths must be absolute, on fixed local storage, and explicitly approved
 (one canonical path per line in $ALLOWLIST).
+The approval list must be owned by you and not writable by group or others.
 Only HTTP(S) and Steam game-ID URIs are accepted.
 HTTP(S) URLs must have a host and valid percent escapes; userinfo, raw unsafe
 characters and ambiguous authorities are rejected. Use trusted media.
@@ -67,7 +69,7 @@ log() {
 check_dependencies() {
     local mode="${1:-}" cmd
     local missing=0
-    local -a deps=(lsblk findmnt udevadm udisksctl xdg-open realpath head timeout flock stdbuf mktemp rm)
+    local -a deps=(lsblk findmnt udevadm udisksctl xdg-open realpath head timeout flock stdbuf mktemp rm stat)
     if [[ "$mode" == launch || "$mode" == daemon ]]; then
         deps+=(systemd-run)
     fi
@@ -158,8 +160,13 @@ unmount_floppy() {
 }
 
 read_targets() {
-    local line target
+    local line target first=1
     while IFS= read -r line || [[ -n "$line" ]]; do
+        # A UTF-8 BOM is a file header, not part of the first target.
+        if (( first )); then
+            line="${line#$'\xef\xbb\xbf'}"
+            first=0
+        fi
         line="${line%$'\r'}"
         [[ "$line" =~ ^[[:space:]]*$ ]] && continue
         [[ "$line" =~ ^[[:space:]]*# ]] && continue
@@ -177,7 +184,7 @@ read_targets() {
 collect_targets() (
     local device="$1" sequence="$2" stale_id="${3:-}"
     local own_id="" expected_id="" candidate_id="" content="" file rc=0 opts
-    local snapshot="" mount_pending=0 unmount_pending=0
+    local snapshot="" mount_pending=0 unmount_pending=0 targets
     local LC_ALL=C
 
     # Only unmount a mount that we can still identify as ours.
@@ -351,7 +358,12 @@ collect_targets() (
 
     # If the launcher mounted the floppy, unmount it before launching any target.
     cleanup_mount || return 1
-    read_targets <<< "$content"
+    targets="$(read_targets <<< "$content")" || return 1
+    if [[ -z "$targets" ]]; then
+        log "No target= entries found in game.txt."
+        return 0
+    fi
+    printf '%s\n' "$targets"
 )
 
 # ------------------------------------------------------------
@@ -397,7 +409,7 @@ fixed_local_path() {
 }
 
 approved_local_path() {
-    local requested="$1" path allow entry quoted
+    local requested="$1" path allow entry quoted mode
     printf -v quoted '%q' "$requested"
     [[ "$requested" == /* ]] || {
         log "Rejected target: $quoted (absolute local path required)."
@@ -423,6 +435,18 @@ approved_local_path() {
         return 1
     }
     fixed_local_path "$allow" "approval list for $quoted" || return 1
+    mode="$(stat -Lc '%a' -- "$allow" 2>/dev/null)" || {
+        log "Rejected target: $quoted (cannot verify approval list permissions)."
+        return 1
+    }
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] || {
+        log "Rejected target: $quoted (cannot verify approval list permissions)."
+        return 1
+    }
+    if (( (8#$mode & 0022) != 0 )); then
+        log "Rejected target: $quoted (approval list is writable by group or others)."
+        return 1
+    fi
     while IFS= read -r entry || [[ -n "$entry" ]]; do
         [[ "$entry" == "$path" ]] && {
             printf '%s\n' "$path"
