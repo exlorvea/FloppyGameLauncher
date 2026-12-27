@@ -1,4 +1,4 @@
-# Bash completion for FloppyGameLauncher.
+# Bash completion for FloppyGameLauncher. 
 # This file can be loaded on demand by bash-completion or sourced directly.
 _floppydisklinux_complete() {
     local cur="${COMP_WORDS[COMP_CWORD]:-}" options=""
