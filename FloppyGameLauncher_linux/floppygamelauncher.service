@@ -1,7 +1,7 @@
 [Unit]
 Description=FloppyGameLauncher Linux media monitor
 PartOf=graphical-session.target
-After=graphical-session-pre.target
+After=graphical-session-pre.target 
 
 [Service]
 Type=exec
