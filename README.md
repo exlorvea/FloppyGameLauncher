@@ -78,6 +78,13 @@ target=https://www.wikipedia.org/
 
 Both examples can be used on Windows and Linux when the appropriate application is installed. Local paths depend on the operating system. Use trusted floppies.
 
+---                                                                   
+ ```text                                                                    
+▄█████ ▄▄ ▄▄  ▄▄▄   ▄▄▄   ▄▄▄▄ ▄▄▄▄▄   ▄▄ ▄▄  ▄▄▄  ▄▄ ▄▄ ▄▄▄▄    ▄▄▄▄  ▄▄     ▄▄▄ ▄▄▄▄▄▄ ▄▄▄▄▄  ▄▄▄  ▄▄▄▄  ▄▄   ▄▄ 
+██     ██▄██ ██▀██ ██▀██ ███▄▄ ██▄▄    ▀███▀ ██▀██ ██ ██ ██▄█▄   ██▄█▀ ██    ██▀██  ██   ██▄▄  ██▀██ ██▄█▄ ██▀▄▀██ 
+▀█████ ██ ██ ▀███▀ ▀███▀ ▄▄██▀ ██▄▄▄     █   ▀███▀ ▀███▀ ██ ██   ██    ██▄▄▄ ██▀██  ██   ██    ▀███▀ ██ ██ ██   ██ 
+
+ ```
 ## Choose your platform
 
 | Platform | Implementation | Installation and documentation |
@@ -102,6 +109,14 @@ The Windows edition is the original implementation. The Linux edition reaches it
 
 The Linux edition has been tested on Debian 13 KDE Plasma (X11) using a USB TEAC floppy reader. Check the [Linux requirements and limitations](FloppyGameLauncher_linux/README.md#requirements) before installing on another distribution or desktop.
 
+
+---                                                                   
+ ```text                                                                    
+████▄   ▄▄▄  ▄▄   ▄▄ ▄▄  ▄▄ ▄▄     ▄▄▄   ▄▄▄  ▄▄▄▄  
+██  ██ ██▀██ ██ ▄ ██ ███▄██ ██    ██▀██ ██▀██ ██▀██ 
+████▀  ▀███▀  ▀█▀█▀  ██ ▀██ ██▄▄▄ ▀███▀ ██▀██ ████▀ 
+                                                    
+ ```
 ## Download
 
 See the [releases page](https://github.com/exlorvea/FloppyGameLauncher/releases) for published versions, or use the files in the platform-specific directories.
