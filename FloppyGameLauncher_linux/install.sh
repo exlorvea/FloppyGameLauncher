@@ -17,7 +17,7 @@ fi
 (( EUID != 0 )) || die "Run as your desktop user, not root."
 
 # Check dependencies before changing anything.
-for cmd in bash cat lsblk findmnt udevadm udisksctl xdg-open realpath head timeout flock stdbuf systemctl systemd-run journalctl install dirname mktemp cp rm rmdir mv; do
+for cmd in bash cat lsblk findmnt udevadm udisksctl xdg-open realpath head timeout flock stdbuf systemctl systemd-run journalctl install dirname mktemp cp rm rmdir mv mkdir ln stat; do
     command -v "$cmd" >/dev/null 2>&1 || die "Missing dependency: $cmd"
 done
 [[ ${HOME:-} == /* && -d "$HOME" ]] || die "Invalid HOME."
@@ -45,6 +45,44 @@ unit="floppygamelauncher.service"
 unit_path="$config/systemd/user/$unit"
 bash_completion="$bash_data/completions/floppydisklinux.bash"
 zsh_completion="$data/zsh/site-functions/_floppydisklinux"
+approval_dir="$config/floppygamelauncher"
+approval_list="$approval_dir/allowed-targets.txt"
+
+# Configuration is user-owned and independent of the installed program.
+# Publish a private empty file without replacing an existing entry.
+ensure_approval_list() {
+    local temporary mode
+    if [[ ! -e "$approval_list" && ! -L "$approval_list" ]]; then
+        if ! mkdir -p -m 700 -- "$approval_dir" ||
+           [[ ! -d "$approval_dir" || ! -O "$approval_dir" || -L "$approval_dir" ]]; then
+            printf 'Warning: cannot create approval list directory: %s\n' "$approval_dir" >&2
+            return 1
+        fi
+        temporary="$(mktemp "$approval_dir/.allowed-targets.XXXXXX")" || return 1
+        # ln -T creates the destination atomically and never follows a directory symlink.
+        if ! ln -T -- "$temporary" "$approval_list"; then
+            rm -f -- "$temporary"
+            # Another writer may have created the list; preserve that entry.
+            [[ -e "$approval_list" || -L "$approval_list" ]] || return 1
+        else
+            rm -f -- "$temporary"
+        fi
+    fi
+    if [[ ! -f "$approval_list" || ! -O "$approval_list" || ! -r "$approval_list" ]]; then
+        printf 'Warning: approval list must be a readable regular file owned by you: %s\n' "$approval_list" >&2
+        return 1
+    fi
+    if ! mode="$(stat -Lc '%a' -- "$approval_list")" ||
+       [[ ! "$mode" =~ ^[0-7]{3,4}$ ]]; then
+        printf 'Warning: cannot verify approval list permissions: %s\n' "$approval_list" >&2
+        return 1
+    fi
+    if (( (8#$mode & 0022) != 0 )); then
+        printf 'Warning: approval list is writable by group or others; local targets will be rejected: %s\n' "$approval_list" >&2
+        return 1
+    fi
+    return 0
+}
 
 # Install completion definitions. Enable startup hooks only after a successful service installation.
 sources=("$source_dir/floppydisklinux" "$source_dir/$unit" "$source_dir/floppydisklinux.bash" "$source_dir/_floppydisklinux")
@@ -133,6 +171,13 @@ systemctl --user is-active --quiet "$unit" || die "The service did not start."
 printf '\nInstalled: '
 "$program" --version
 printf 'User service enabled and started. Existing configuration preserved.\n'
+# A missing or unsuitable approval list must not disable URI launches.
+# Do not change permissions or contents of an existing configuration.
+if ensure_approval_list; then
+    printf 'Approval list: %s\n' "$approval_list"
+else
+    printf 'Warning: approval list needs attention; existing configuration was not overwritten.\n' >&2
+fi
 printf 'Launcher: %s\nView logs: %s --log\n' "$program" "$program"
 
 printf 'Bash completion: %s\nZsh completion: %s\n' "$bash_completion" "$zsh_completion"
