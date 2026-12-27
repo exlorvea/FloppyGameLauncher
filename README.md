@@ -89,7 +89,7 @@ Both examples can be used on Windows and Linux when the appropriate application 
 
 | Platform | Implementation | Installation and documentation |
 | --- | --- | --- |
-| Windows | PowerShell + VBScript | [Windows README](FloppyGameLauncher/README.md) |
+| Windows | PowerShell + VBScript | [Windows README](FloppyGameLauncher_windows/README.md) |
 | Linux | Bash + systemd user service | [Linux README](FloppyGameLauncher_linux/README.md) |
 
 The Windows edition is the original implementation. The Linux edition reaches its first stable version, **1.0.0**, with automatic media detection, manual launch, multiple targets, validation of local targets, logs, installation and uninstallation, and Bash/Zsh completion.
