@@ -14,3 +14,4 @@ target=https://www.wikipedia.org/
 
 # Local folder (must also be approved)
 # target=/home/user/Games
+
