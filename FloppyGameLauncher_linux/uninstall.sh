@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Remove only the installed launcher, user service, completion files and managed startup lines.
 set -euo pipefail
-
+ 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
 if [[ ${1:-} == --help && $# == 1 ]]; then
