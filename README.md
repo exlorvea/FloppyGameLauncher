@@ -121,6 +121,12 @@ The Linux edition has been tested on Debian 13 KDE Plasma (X11) using a USB TEAC
 
 See the [releases page](https://github.com/exlorvea/FloppyGameLauncher/releases) for published versions, or use the files in the platform-specific directories.
 
+
+---
+
+## Portfolio
+
+[Read more about how FloppyGameLauncher started and how I ported it to Linux](https://exlorvea.github.io/leo-linux-portefolio/projet_FloppyGameLauncher.html) (in French).
 ---
 ```text                                          
   ██     ▄▄  ▄▄▄▄ ▄▄▄▄▄ ▄▄  ▄▄  ▄▄▄▄ ▄▄▄▄▄ 
