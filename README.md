@@ -126,7 +126,7 @@ See the [releases page](https://github.com/exlorvea/FloppyGameLauncher/releases)
 
 ## Portfolio
 
-[Read more about how FloppyGameLauncher started and how I ported it to Linux](https://exlorvea.github.io/leo-linux-portefolio/projet_FloppyGameLauncher.html) (in French).
+[Read more about how FloppyGameLauncher started and how I ported it to Linux](https://exlorvea.github.io/leo-linux-portefolio/FloppyGameLauncher.html) (in French).
 ---
 ```text                                          
   ██     ▄▄  ▄▄▄▄ ▄▄▄▄▄ ▄▄  ▄▄  ▄▄▄▄ ▄▄▄▄▄ 
